@@ -1,0 +1,225 @@
+// AI Speedrun 0.4.0 — Vạn Kiếp Tu Tiên (mod API v1).
+// Tên hàm game lấy từ mã nguồn mod Trainer, Trợ Lý Gọn và Hỗ Trợ Tân Thủ; chưa chạy thử trong game thật.
+(function () {
+const VERSION = '0.4.0';
+(window.tuTienMods = window.tuTienMods || []).push({
+  id: 'ai_speedrun',
+  name: 'AI Speedrun',
+  version: VERSION,
+  apiVersion: 1,
+  ready(tt, mod) {
+    let timer = null, turns = 0, hunts = 0, last = '', repeats = 0, box = {};
+    const G = () => tt.game;
+
+    // Bản game có thể để module ở tt.src['core/…'] (Trainer) hoặc tt.core['…'] (Trợ Đạo)
+    function findFn(path, name) {
+      const direct = [tt.src && tt.src['core/' + path], tt.core && tt.core[path], tt.core];
+      for (const m of direct) if (m && typeof m[name] === 'function') return m[name];
+      for (const all of [tt.src, tt.core])
+        for (const m of Object.values(all || {})) if (m && typeof m[name] === 'function') return m[name];
+      return null;
+    }
+    const state = () => (typeof tt.state === 'function' && tt.state()) || G().state;
+    const content = () => tt.content || G().env.content;
+
+    const log = (s) => {
+      if (!box.log) return;
+      box.log.textContent = (s + '\n' + box.log.textContent).slice(0, 3000);
+    };
+    const stop = (why) => {
+      clearTimeout(timer);
+      timer = null;
+      if (!why) return;
+      log('DỪNG: ' + why);
+      if (mod.log) mod.log('AI Speedrun dừng: ' + why);
+      if (mod.ui.toast) mod.ui.toast('AI dừng: ' + why);
+    };
+    // Game không ném lỗi ra ngoài mà ghi vào state.error
+    const call = (fn) => {
+      const before = state().error;
+      fn(G());
+      const after = state().error;
+      if (after && after !== before) throw new Error(String(after.message || after));
+    };
+
+    const settings = () => {
+      const o = (state().meta.settings || {})['tu-tien:combat-automation'];
+      const ok = o && Array.isArray(o.skillPriority);
+      return Object.assign({}, ok ? o : { usePills: false, useTalismans: false, skillPriority: [] },
+        { enabled: true, autoEndTurn: true });
+    };
+
+    function fight(run) {
+      const tran = run.tran;
+      if (tran.ketThuc) {
+        call((g) => g.xongTran());
+        turns = 0;
+        return log('Xong trận: ' + tran.ketThuc);
+      }
+      if (!box.fight.checked) return stop('đang có trận, bạn tự đánh');
+      if (tran.pvp) return stop('trận đấu đặc biệt, bạn tự đánh');
+      if (!(run.nhanVat.thuongThe < 2)) return stop('đang thương nặng, thua là chết');
+      // Đầu trận: chỉ đánh khi game dự đoán thắng
+      if (!turns) {
+        const d = G().duKienTran();
+        if (!d || !d.thang) return stop('game dự đoán không thắng, bạn tự xử (bỏ chạy)');
+        if (d.duocTocChien) {
+          log('Tốc chiến');
+          return call((g) => g.tocChienTran());
+        }
+      }
+      if (++turns > 200) return stop('trận quá 200 lượt');
+      if (!tran.daGiaoChien) return call((g) => g.hanhDongTran({ loai: 'giao_chien' }));
+      const next = findFn('combat/playerAutomation', 'nextAutomatedAction');
+      const act = next && next(tran, content(), settings());
+      if (!act) return stop('AI không chọn được chiêu, bạn tự đánh');
+      call((g) => g.hanhDongTran(act));
+    }
+
+    // Chỉ đánh ở mức rủi ro người chơi cho phép
+    const allowed = (level) => level === 'an_toan' || (level === 'ngang_suc' && box.even.checked);
+    const plain = (t) => String(t || '').replace(/[\ue000-\uf8ff]/g, '');
+
+    function event() {
+      const v = G().encounterView();
+      if (!v) return stop('sự kiện lạ, không đọc được');
+      if (v.waiting === 'enemy_escape') return call((g) => g.choosePursuit('release'));
+      if (v.waiting) return stop('sự kiện cần bạn quyết: ' + v.waiting);
+      if (v.done) return call((g) => g.closeEncounter());
+      if (!box.events.checked) return stop('có sự kiện, bạn tự chọn');
+      // Bỏ lựa chọn cần xác nhận, tốn đồ hoặc quá nguy hiểm
+      const ok = (v.choices || []).filter((c) => c.available && !c.xacNhan && !(c.vat || []).length &&
+        (!c.risk || allowed(c.risk.level)));
+      const pick = ok.find((c) => c.risk) || ok.find((c) => !c.thoat && !c.check) ||
+        ok.find((c) => c.thoat) || ok[0];
+      if (!pick) return stop('không có lựa chọn an toàn, bạn tự chọn');
+      const sig = v.id + '#' + pick.index;
+      repeats = sig === last ? repeats + 1 : 0;
+      last = sig;
+      if (repeats >= 5) return stop('sự kiện lặp lại, bạn tự chọn');
+      log('Sự kiện: ' + plain(pick.text));
+      call((g) => g.choose(pick.index));
+    }
+
+    function readyForBreakthrough(nv) {
+      const need = findFn('kernel/realms', 'tuViCan');
+      if (!need) return false;
+      const max = (tt.core && tt.core['kernel/realms'] || tt.src && tt.src['core/kernel/realms'] || {}).TIEU_MAX;
+      return nv.tuVi >= need(nv.canhGioi, nv.tieuCanhGioi) && nv.tieuCanhGioi >= (max === undefined ? 3 : max);
+    }
+
+    function hunt(run) {
+      if (!box.hunt.checked || run.nhanVat.thuongThe > 0 || hunts >= 5) return false;
+      if (typeof G().huntTargets !== 'function' || G().targetHuntBlock()) return false;
+      const target = (G().huntTargets() || []).find((t) => {
+        const r = G().huntRisk(t.id, false);
+        return r && allowed(r.level);
+      });
+      if (!target) return false;
+      hunts++;
+      log('Săn yêu thú');
+      call((g) => g.targetedHunt(target.id, false));
+      return true;
+    }
+
+    function sit(run) {
+      const years = Number(box.years.value);
+      if (!(years >= 1 && years <= 100)) return stop('số năm phải từ 1 tới 100');
+      const nv = run.nhanVat;
+      const maxAge = findFn('character/character', 'thoNguyenToiDa');
+      if (maxAge) {
+        if (!(maxAge(nv) - nv.tuoi > years + 5)) return stop('thọ còn ít');
+      } else if (years > 1) {
+        return stop('không đọc được thọ nguyên: để 1 năm');
+      }
+      const key = () => {
+        const n = state().run.nhanVat;
+        return n.canhGioi + '/' + n.tieuCanhGioi + '/' + n.tuVi;
+      };
+      const before = key();
+      call((g) => g.beQuan());
+      try {
+        call((g) => g.nhapDinh({ nam: years, dan: [], luyenHoa: false, nextMinorRealm: false, untilExhausted: false }));
+      } catch (e) {
+        G().nhapDinh(null);
+        throw e;
+      }
+      hunts = 0;
+      log('Bế quan, tu vi ' + key());
+      if (!state().run.active && !state().run.tran && key() === before) stop('tu vi không tăng: cần đi nơi khác hoặc phá bình cảnh');
+    }
+
+    function step() {
+      const run = state().run;
+      if (!run || !run.nhanVat || run.ketThuc) return stop('không có kiếp đang chơi');
+      if (run.realmTrip) return stop('đang trong bí cảnh');
+      if (run.tran) return fight(run);
+      turns = 0;
+      if (run.active) return event();
+      if (run.bienCo) return stop('có biến cố, bạn tự chọn');
+      if (readyForBreakthrough(run.nhanVat)) {
+        if (typeof G().dotPha === 'function') G().dotPha();
+        return stop('đủ tu vi đại đột phá: bạn chuẩn bị đan rồi bấm đột phá');
+      }
+      if (!hunt(run)) sit(run);
+    }
+
+    function loop() {
+      try {
+        step();
+      } catch (e) {
+        stop('lỗi: ' + (e && e.message || e));
+      }
+      if (timer !== null) timer = setTimeout(loop, 800);
+    }
+
+    function apiNames(obj) {
+      const names = new Set();
+      for (let o = obj; o && o !== Object.prototype; o = Object.getPrototypeOf(o))
+        Object.getOwnPropertyNames(o).forEach((k) => names.add(k));
+      return [...names];
+    }
+
+    mod.ui.addPanel({
+      id: 'ai_speedrun',
+      title: 'AI Speedrun ' + VERSION,
+      mount(host) {
+        host.innerHTML =
+          '<div style="display:flex;flex-direction:column;gap:8px;min-width:240px">' +
+          '<label>Số năm mỗi lần bế quan <input data-k="years" type="number" value="1" min="1" max="100" style="width:4em"></label>' +
+          '<label><input data-k="fight" type="checkbox" checked> Tự đánh</label>' +
+          '<label><input data-k="events" type="checkbox" checked> Tự chọn sự kiện</label>' +
+          '<label><input data-k="hunt" type="checkbox" checked> Tự săn yêu</label>' +
+          '<label><input data-k="even" type="checkbox"> Dám đánh trận ngang sức (vàng)</label>' +
+          '<button data-k="start">▶ Chạy</button><button data-k="halt">■ Dừng</button>' +
+          '<button data-k="api">Chẩn đoán (gửi cho Claude)</button>' +
+          '<textarea data-k="out" rows="3" readonly></textarea>' +
+          '<pre data-k="log" style="white-space:pre-wrap;max-height:160px;overflow:auto;margin:0"></pre></div>';
+        box = {};
+        host.querySelectorAll('[data-k]').forEach((el) => { box[el.dataset.k] = el; });
+        box.start.onclick = () => {
+          if (timer !== null) return;
+          turns = hunts = repeats = 0;
+          last = '';
+          log('Bắt đầu');
+          timer = setTimeout(loop, 0);
+        };
+        box.halt.onclick = () => stop('bạn bấm dừng');
+        box.api.onclick = () => {
+          const mods = (all) => Object.fromEntries(Object.keys(all || {}).map((k) => [k, Object.keys(all[k] || {})]));
+          box.out.value = JSON.stringify({
+            mod: VERSION,
+            game: tt.gameVersion,
+            tt: Object.keys(tt),
+            actions: apiNames(G() || {}),
+            src: mods(tt.src),
+            core: mods(tt.core),
+          });
+          box.out.select();
+          if (navigator.clipboard) navigator.clipboard.writeText(box.out.value).catch(() => {});
+        };
+      },
+    });
+  },
+});
+})();
