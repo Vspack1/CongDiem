@@ -1,7 +1,7 @@
-// AI Speedrun 0.5.0 — Vạn Kiếp Tu Tiên (mod API v1).
+// AI Speedrun 0.6.0 — Vạn Kiếp Tu Tiên (mod API v1).
 // Tên hàm game lấy từ mã nguồn mod Trainer, Trợ Lý Gọn và Hỗ Trợ Tân Thủ; chưa chạy thử trong game thật.
 (function () {
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 (window.tuTienMods = window.tuTienMods || []).push({
   id: 'ai_speedrun',
   name: 'AI Speedrun',
@@ -189,14 +189,38 @@ const VERSION = '0.5.0';
       if (now.viTri !== to.slot && !now.active && !now.tran && !now.bienCo) stop('không đi được tới ' + (to.name || to.slot));
     }
 
+    // Chỉ đọc bí cảnh và chỉ đường ra: chưa biết lệnh di chuyển của game nên không tự đi
+    function exitInfo() {
+      const v = typeof G().realmTripView === 'function' && G().realmTripView();
+      if (!v) return 'Không đọc được bí cảnh.';
+      const trip = state().run.realmTrip || {};
+      const zones = v.zones || [];
+      const known = (z) => z.seen !== 'hidden';
+      const name = (z) => (z.name && z.name !== '?' ? z.name : z.kindName || z.id);
+      const gate = trip.ext && trip.ext.gate && zones.find((z) => z.id === trip.ext.gate);
+      const doors = gate ? [gate] : zones.filter((z) => z.kind === 'cua' && known(z));
+      const lines = ['Còn ' + Math.max(0, v.limit - v.day) + '/' + v.limit + ' ngày'];
+      lines.push(doors.length
+        ? 'Cửa ra: ' + doors.map((z) => name(z) + (known(z) ? '' : ' (chưa tìm thấy)')).join(', ')
+        : 'Chưa thấy cửa ra, đi mở thêm bản đồ');
+      for (const a of v.actions || [])
+        if (a.action === 'exit') lines.push((a.disabled ? 'Chưa ra được: ' + a.disabled : 'Ra được ngay: ' + a.label));
+      return lines.join('\n');
+    }
+
+    function realm() {
+      log(exitInfo());
+      stop('đang trong bí cảnh, bạn tự đi (gặp trận hay sự kiện thì bấm Chạy để AI lo)');
+    }
+
     function step() {
       const run = state().run;
       if (!run || !run.nhanVat || run.ketThuc) return stop('không có kiếp đang chơi');
-      if (run.realmTrip) return stop('đang trong bí cảnh');
       if (run.tran) return fight(run);
       turns = 0;
       if (run.active) return event();
       if (run.bienCo) return stop('có biến cố, bạn tự chọn');
+      if (run.realmTrip) return realm();
       if (readyForBreakthrough(run.nhanVat)) {
         if (typeof G().dotPha === 'function') G().dotPha();
         return stop('đủ tu vi đại đột phá: bạn chuẩn bị đan rồi bấm đột phá');
@@ -236,6 +260,7 @@ const VERSION = '0.5.0';
           '<label><input data-k="travel" type="checkbox" checked> Tự đi tìm sự kiện</label>' +
           '<label><input data-k="even" type="checkbox"> Dám đánh trận ngang sức (vàng)</label>' +
           '<button data-k="start">▶ Chạy</button><button data-k="halt">■ Dừng</button>' +
+          '<button data-k="exit">Tìm cửa ra bí cảnh</button>' +
           '<button data-k="api">Chẩn đoán (gửi cho Claude)</button>' +
           '<textarea data-k="out" rows="3" readonly></textarea>' +
           '<pre data-k="log" style="white-space:pre-wrap;max-height:160px;overflow:auto;margin:0"></pre></div>';
@@ -250,9 +275,23 @@ const VERSION = '0.5.0';
           timer = setTimeout(loop, 0);
         };
         box.halt.onclick = () => stop('bạn bấm dừng');
+        box.exit.onclick = () => {
+          try {
+            log(state().run.realmTrip ? exitInfo() : 'Đang không ở trong bí cảnh');
+          } catch (e) {
+            log('lỗi: ' + e.message);
+          }
+        };
         box.api.onclick = () => {
           const mods = (all) => Object.fromEntries(Object.keys(all || {}).map((k) => [k, Object.keys(all[k] || {})]));
+          let trip = null;
+          try {
+            trip = G().realmTripView ? G().realmTripView() : null;
+          } catch (e) {
+            trip = String(e);
+          }
           box.out.value = JSON.stringify({
+            trip,
             mod: VERSION,
             game: tt.gameVersion,
             tt: Object.keys(tt),
