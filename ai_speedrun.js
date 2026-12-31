@@ -1,14 +1,14 @@
-// AI Speedrun 0.4.0 — Vạn Kiếp Tu Tiên (mod API v1).
+// AI Speedrun 0.5.0 — Vạn Kiếp Tu Tiên (mod API v1).
 // Tên hàm game lấy từ mã nguồn mod Trainer, Trợ Lý Gọn và Hỗ Trợ Tân Thủ; chưa chạy thử trong game thật.
 (function () {
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 (window.tuTienMods = window.tuTienMods || []).push({
   id: 'ai_speedrun',
   name: 'AI Speedrun',
   version: VERSION,
   apiVersion: 1,
   ready(tt, mod) {
-    let timer = null, turns = 0, hunts = 0, last = '', repeats = 0, box = {};
+    let timer = null, turns = 0, hunts = 0, last = '', repeats = 0, box = {}, visited = {};
     const G = () => tt.game;
 
     // Bản game có thể để module ở tt.src['core/…'] (Trainer) hoặc tt.core['…'] (Trợ Đạo)
@@ -90,7 +90,9 @@ const VERSION = '0.4.0';
       // Bỏ lựa chọn cần xác nhận, tốn đồ hoặc quá nguy hiểm
       const ok = (v.choices || []).filter((c) => c.available && !c.xacNhan && !(c.vat || []).length &&
         (!c.risk || allowed(c.risk.level)));
-      const pick = ok.find((c) => c.risk) || ok.find((c) => !c.thoat && !c.check) ||
+      const nv = state().run.nhanVat;
+      const leave = nv.canhGioi >= 1 && ok.find((c) => /Xuất quan/i.test(plain(c.text)));
+      const pick = leave || ok.find((c) => c.risk) || ok.find((c) => !c.thoat && !c.check) ||
         ok.find((c) => c.thoat) || ok[0];
       if (!pick) return stop('không có lựa chọn an toàn, bạn tự chọn');
       const sig = v.id + '#' + pick.index;
@@ -149,6 +151,44 @@ const VERSION = '0.4.0';
       if (!state().run.active && !state().run.tran && key() === before) stop('tu vi không tăng: cần đi nơi khác hoặc phá bình cảnh');
     }
 
+    // Đi tới địa danh gần nhất, đủ an toàn, lâu chưa ghé
+    function travel(run) {
+      const years = findFn('world/travel', 'travelYears');
+      const danger = findFn('encounter/do_hiem', 'mucHiem');
+      const chenh = findFn('encounter/do_hiem', 'shownChenh');
+      if (!years || !danger || !chenh || typeof G().readCtx !== 'function' || typeof G().travelTo !== 'function')
+        return stop('bản game này không đọc được bản đồ, bấm Chẩn đoán gửi mình');
+      const ctx = G().readCtx();
+      const near = () => {
+        let best = null;
+        for (const slot of ctx.run.daKhamPha) {
+          if (slot === run.viTri || run.nam - visited[slot] < 5) continue;
+          const info = ctx.world.info(slot);
+          if (!info || !info.diaDanh) continue;
+          const level = danger(chenh(ctx, ctx.run, slot));
+          if (!level || !allowed(level.id)) continue;
+          const y = years(ctx, slot);
+          if (!(y >= 0 && y <= 3) || (G().travelBlockReason && G().travelBlockReason(slot))) continue;
+          if (!best || y < best.y) best = { slot, y, name: info.ten };
+        }
+        return best;
+      };
+      let to = near();
+      if (!to) {
+        visited = {};
+        to = near();
+      }
+      if (!to) return stop('không có chỗ an toàn nào gần đây, bạn tự đi');
+      const maxAge = findFn('character/character', 'thoNguyenToiDa');
+      if (maxAge && !(maxAge(run.nhanVat) - run.nhanVat.tuoi > to.y + 5)) return stop('thọ còn ít');
+      visited[run.viTri] = visited[to.slot] = run.nam;
+      hunts = 0;
+      log('Đi tới ' + (to.name || to.slot));
+      call((g) => g.travelTo(to.slot));
+      const now = state().run;
+      if (now.viTri !== to.slot && !now.active && !now.tran && !now.bienCo) stop('không đi được tới ' + (to.name || to.slot));
+    }
+
     function step() {
       const run = state().run;
       if (!run || !run.nhanVat || run.ketThuc) return stop('không có kiếp đang chơi');
@@ -161,7 +201,10 @@ const VERSION = '0.4.0';
         if (typeof G().dotPha === 'function') G().dotPha();
         return stop('đủ tu vi đại đột phá: bạn chuẩn bị đan rồi bấm đột phá');
       }
-      if (!hunt(run)) sit(run);
+      if (hunt(run)) return;
+      // Bế quan chỉ để lên Luyện Khí hoặc dưỡng thương, còn lại đi tìm sự kiện
+      if (run.nhanVat.canhGioi < 1 || run.nhanVat.thuongThe > 0 || !box.travel.checked) return sit(run);
+      travel(run);
     }
 
     function loop() {
@@ -190,6 +233,7 @@ const VERSION = '0.4.0';
           '<label><input data-k="fight" type="checkbox" checked> Tự đánh</label>' +
           '<label><input data-k="events" type="checkbox" checked> Tự chọn sự kiện</label>' +
           '<label><input data-k="hunt" type="checkbox" checked> Tự săn yêu</label>' +
+          '<label><input data-k="travel" type="checkbox" checked> Tự đi tìm sự kiện</label>' +
           '<label><input data-k="even" type="checkbox"> Dám đánh trận ngang sức (vàng)</label>' +
           '<button data-k="start">▶ Chạy</button><button data-k="halt">■ Dừng</button>' +
           '<button data-k="api">Chẩn đoán (gửi cho Claude)</button>' +
@@ -201,6 +245,7 @@ const VERSION = '0.4.0';
           if (timer !== null) return;
           turns = hunts = repeats = 0;
           last = '';
+          visited = {};
           log('Bắt đầu');
           timer = setTimeout(loop, 0);
         };
